@@ -1,0 +1,8 @@
+{
+  "id": "screenshot",
+  "name": "화면 저장",
+  "version": "1.0",
+  "api": 1,
+  "description": "지금 화면을 그림 파일(PNG)로 저장합니다. Ctrl+S.",
+  "author": "MarkPlayer 예제"
+}

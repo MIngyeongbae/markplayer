@@ -1,0 +1,8 @@
+{
+  "id": "ai",
+  "name": "AI 로 묻기",
+  "version": "1.0.0",
+  "api": 1,
+  "author": "MarkPlayer",
+  "description": "영상을 멈추고 화면을 드래그하면 그 부분을 AI 에게 물어봅니다. PC 에 설치된 claude 나 codex 를 실행해 사용자의 구독으로 묻습니다."
+}
