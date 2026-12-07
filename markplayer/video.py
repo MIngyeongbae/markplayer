@@ -71,6 +71,7 @@ class VideoWidget(QWidget):
     pauseChanged = Signal(bool)
     volumeChanged = Signal(float)
     muteChanged = Signal(bool)
+    speedChanged = Signal(float)
     eofChanged = Signal(bool)
     tracksChanged = Signal()
     fileLoaded = Signal()
@@ -158,6 +159,7 @@ class VideoWidget(QWidget):
         p.observe_property("pause", lambda _n, v: self.pauseChanged.emit(bool(v)))
         p.observe_property("volume", lambda _n, v: self.volumeChanged.emit(float(v or 0)))
         p.observe_property("mute", lambda _n, v: self.muteChanged.emit(bool(v)))
+        p.observe_property("speed", lambda _n, v: self.speedChanged.emit(float(v or 1.0)))
         p.observe_property("eof-reached", lambda _n, v: self.eofChanged.emit(bool(v)))
         p.observe_property("track-list", lambda _n, _v: self.tracksChanged.emit())
         p.observe_property("osd-dimensions", lambda _n, _v: self._dimsChanged.emit())
@@ -258,6 +260,18 @@ class VideoWidget(QWidget):
 
     def has_video(self) -> bool:
         return self._loaded and bool(self.get("dwidth"))
+
+    def display_size(self) -> tuple[int, int] | None:
+        """영상이 화면에 나가는 크기 (화면 비율과 회전을 맞춘 뒤). 영상이 없거나 음악 파일의 표지 그림이면 None."""
+        track = self.get("current-tracks/video")    # 음악 파일에서는 없다 (dwidth 는 빈 창의 크기가 나온다)
+        if not self._loaded or not isinstance(track, dict) or track.get("albumart") or track.get("image"):
+            return None
+        width, height = self.get("dwidth"), self.get("dheight")
+        if not width or not height:
+            return None
+        if int(self.get("video-out-params/rotate", 0)) % 180 == 90:     # 세워 찍은 영상: 화면에는 돌려서 나간다
+            width, height = height, width
+        return int(width), int(height)
 
     def toggle_pause(self) -> None:
         if not self._loaded:

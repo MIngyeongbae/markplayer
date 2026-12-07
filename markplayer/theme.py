@@ -33,9 +33,13 @@ QLabel {{ color: {TEXT}; }}
 #controlBar QLabel {{ color: {DIM}; }}
 QLabel#dim {{ color: {DIM}; font-size: 9pt; }}
 QLabel#thumb {{ background: {PANEL}; color: {FAINT}; border: 1px solid {LINE}; border-radius: 4px; }}
+#seekPreview {{ background: {PANEL}; border: 1px solid {LINE}; }}
+#seekPreview QLabel {{ color: {TEXT}; }}
+#seekPreview QLabel#previewPicture {{ background: {BLACK}; }}
 QToolButton {{ color: {DIM}; padding: 4px 7px; border: none; border-radius: 4px; background: transparent; }}
 QToolButton:hover {{ background: {HOVER}; color: {TEXT}; }}
 QToolButton:checked {{ background: {SELECT}; color: #ffffff; }}
+QToolButton[accent="true"] {{ color: #ffffff; }}
 QToolButton::menu-indicator {{ image: none; }}
 QPushButton {{ background: {PANEL}; color: {TEXT}; border: 1px solid {LINE}; border-radius: 4px; padding: 4px 9px; }}
 QPushButton:hover {{ background: {HOVER}; }}

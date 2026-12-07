@@ -10,7 +10,7 @@ import ctypes
 import time
 from pathlib import Path
 
-from PySide6.QtCore import QPoint, Qt, QTimer
+from PySide6.QtCore import QEvent, QPoint, Qt, QTimer
 from PySide6.QtGui import QAction, QActionGroup, QCursor, QKeySequence
 from PySide6.QtWidgets import (
     QApplication, QDockWidget, QFileDialog, QMainWindow, QMenu, QMessageBox, QVBoxLayout, QWidget,
@@ -18,16 +18,18 @@ from PySide6.QtWidgets import (
 
 from . import __version__, subtitles
 from .capture import Capture, format_time, save_capture
-from .controls import ControlBar
+from .controls import ControlBar, speed_text
 from .events import EventHub
 from .plugins import PluginManager
 from .settings import APP_NAME, Settings, sub_dir
 from .theme import dark_title_bar
+from .thumbs import Thumbnailer
 from .video import VideoWidget
 
 SUB_FILTER = "자막 (" + " ".join(f"*{ext}" for ext in sorted(subtitles.SUB_EXTS)) + ");;모든 파일 (*)"
 MEDIA_FILTER = "영상과 음악 (" + " ".join(f"*{ext}" for ext in sorted(subtitles.MEDIA_EXTS)) + ");;모든 파일 (*)"
 IDLE_SECONDS = 2.5      # 재생 중 마우스를 이만큼 가만히 두면 조작 막대와 커서를 숨긴다
+SPEEDS = (0.25, 0.5, 0.75, 1.0, 1.25, 1.5, 1.75, 2.0)     # 배속 메뉴에 나오는 값. X / C 키로는 0.25~4배까지 0.1씩 바꾼다
 
 
 class MainWindow(QMainWindow):
@@ -53,6 +55,7 @@ class MainWindow(QMainWindow):
 
         self.video = VideoWidget(settings, sub_dir("watch_later"), self)
         self.controls = ControlBar(self)
+        self.thumbs = Thumbnailer(self)         # 탐색 막대 미리보기에 쓸 화면을 만든다 (처음 쓸 때 엔진이 뜬다)
         central = QWidget(self)
         layout = QVBoxLayout(central)
         layout.setContentsMargins(0, 0, 0, 0)
@@ -172,7 +175,8 @@ class MainWindow(QMainWindow):
         self.menu_play.addSeparator()
         self.menu_play.addActions([self.act_prev, self.act_next])
         self.menu_play.addSeparator()
-        self.menu_play.addActions([self.act_slower, self.act_faster, self.act_speed_reset])
+        self.menu_speed = self.menu_play.addMenu("재생 속도")
+        self.menu_speed.aboutToShow.connect(self._fill_speed_menu)
         self.menu_play.addSeparator()
         self.menu_render = self.menu_play.addMenu("화면 처리")
         self.menu_render.addActions([self.opt_sync, self.opt_deinterlace, self.opt_hwdec, self.opt_light])
@@ -204,6 +208,7 @@ class MainWindow(QMainWindow):
         v.eofChanged.connect(self._on_eof)
         v.volumeChanged.connect(self._on_volume)
         v.muteChanged.connect(self._on_mute)
+        v.speedChanged.connect(c.set_speed)
         v.fileLoaded.connect(self._on_file_loaded)
         v.clicked.connect(self._on_video_clicked)
         v.doubleClicked.connect(self._on_video_double_clicked)
@@ -219,8 +224,11 @@ class MainWindow(QMainWindow):
         c.nextClicked.connect(lambda: self.step_playlist(1))
         c.seekMoved.connect(lambda f: v.seek_absolute(f * self.duration, exact=False))
         c.seekReleased.connect(lambda f: v.seek_absolute(f * self.duration, exact=True))
+        c.seekHovered.connect(self._on_seek_hover)
+        self.thumbs.ready.connect(self._on_thumbnail)
         c.volumeMoved.connect(self.set_volume)
         c.muteClicked.connect(self.toggle_mute)
+        c.speedClicked.connect(self._popup_speed_menu)
         c.subtitleClicked.connect(self._popup_sub_menu)
         c.menuClicked.connect(self._popup_main_menu)
         c.fullscreenClicked.connect(self.toggle_fullscreen)
@@ -331,6 +339,9 @@ class MainWindow(QMainWindow):
         self.current = path
         self.duration = 0.0
         self._ended = False
+        self.thumbs.cancel()
+        self.controls.hide_preview()
+        self.controls.set_preview_image(None)
         self.video.load(path)
         self.setWindowTitle(f"{path.name} - {APP_NAME}")
         self.settings.add_recent(str(path))
@@ -389,10 +400,48 @@ class MainWindow(QMainWindow):
         self.video.show_text(f"{format_time(position, self.duration >= 3600)} / "
                              f"{format_time(self.duration, self.duration >= 3600)}", 800)
 
-    def change_speed(self, delta: float | None) -> None:
-        speed = 1.0 if delta is None else min(4.0, max(0.25, round(float(self.video.get("speed", 1.0)) + delta, 2)))
+    def set_speed(self, speed: float) -> None:
+        speed = min(4.0, max(0.25, round(float(speed), 2)))
         self.video.player.speed = speed
-        self.video.show_text(f"속도 {speed:.1f}배")
+        self.video.show_text(f"속도 {speed_text(speed)}배")
+
+    def change_speed(self, delta: float | None) -> None:
+        """delta 만큼 빠르게(느리게). None 이면 원래 속도로."""
+        self.set_speed(1.0 if delta is None else float(self.video.get("speed", 1.0)) + delta)
+
+    def _fill_speed_menu(self) -> None:
+        menu = self.menu_speed
+        menu.clear()
+        group = QActionGroup(menu)
+        current = float(self.video.get("speed", 1.0))
+        choices = [(speed, "보통" if speed == 1.0 else f"{speed_text(speed)}배") for speed in SPEEDS]
+        if not any(abs(speed - current) < 0.005 for speed in SPEEDS):       # X / C 키로 맞춘 값
+            choices.append((current, f"직접 맞춘 속도 ({speed_text(current)}배)"))
+        for speed, label in choices:
+            action = menu.addAction(label)
+            action.setCheckable(True)
+            action.setChecked(abs(speed - current) < 0.005)
+            action.triggered.connect(lambda *_, s=speed: self.set_speed(s))
+            group.addAction(action)
+        menu.addSeparator()
+        menu.addActions([self.act_slower, self.act_faster, self.act_speed_reset])
+
+    def _popup_speed_menu(self) -> None:
+        self._fill_speed_menu()
+        self._popup_above(self.menu_speed, self.controls.speed_button)
+
+    def _on_seek_hover(self, fraction: float) -> None:
+        """탐색 막대에 마우스를 올렸다: 그 자리의 시간을 띄우고, 영상이면 그 자리의 화면도 부탁한다."""
+        if self.current is None or self.duration <= 0:
+            return
+        size = self.video.display_size()
+        self.controls.show_preview(fraction, size)
+        if size is not None:
+            self.thumbs.request(self.current, fraction * self.duration, self.controls.preview_box())
+
+    def _on_thumbnail(self, path: str, _seconds: float, image) -> None:
+        if self.current is not None and path == str(self.current):      # 그사이 다른 파일을 열었으면 버린다
+            self.controls.set_preview_image(image)
 
     def set_volume(self, volume: float) -> None:
         self.video.player.volume = min(130.0, max(0.0, volume))
@@ -635,6 +684,11 @@ class MainWindow(QMainWindow):
             self.controls.set_dimmed(hide)
             self.video.update_cursor(hidden=hide)
 
+    def changeEvent(self, event) -> None:
+        if event.type() == QEvent.ActivationChange and not self.isActiveWindow():
+            self.controls.hide_preview()    # 다른 창으로 넘어가면 미리보기가 그 위에 남지 않게 한다
+        super().changeEvent(event)
+
     def about(self) -> None:
         active = [info.name for info in self.plugins.plugins if info.active]
         QMessageBox.information(
@@ -662,6 +716,8 @@ class MainWindow(QMainWindow):
             geometry = self.geometry()
             self.settings["window"] = [geometry.x(), geometry.y(), geometry.width(), geometry.height()]
         self._idle_timer.stop()
+        self.controls.hide_preview()
+        self.thumbs.shutdown()
         self.plugins.shutdown()
         self.video.shutdown()
         self.settings.save()

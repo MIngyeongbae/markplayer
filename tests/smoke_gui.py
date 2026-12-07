@@ -27,7 +27,7 @@ os.environ["MARKPLAYER_DATA"] = str(out / "data")
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from PIL import Image  # noqa: E402
-from PySide6.QtCore import QEvent, QPointF, Qt, QTimer  # noqa: E402
+from PySide6.QtCore import QEvent, QPoint, QPointF, Qt, QTimer  # noqa: E402
 from PySide6.QtGui import QMouseEvent  # noqa: E402
 from PySide6.QtWidgets import QApplication  # noqa: E402
 
@@ -302,6 +302,54 @@ win.change_sub_delay(None)
 win.change_sub_scale(0.1)
 check("자막 크기 조절", abs(float(video.get("sub-scale", 0)) - 1.1) < 1e-6)
 win.change_sub_scale(-0.1)
+
+# ---- 배속: 조작 막대의 버튼과 메뉴 ----
+controls = win.controls
+check("배속 버튼이 조작 막대에 있고 지금 속도를 보여 줌", controls.speed_button.text() == "1x"
+      and controls._layout.indexOf(controls.speed_button) >= 0 and controls.speed_button.isVisible(), controls.speed_button.text())
+win._fill_speed_menu()
+choices = {a.text(): a for a in win.menu_speed.actions() if a.isCheckable()}
+check("배속 메뉴에 0.25~2배가 있고 '보통'이 골라져 있음", list(choices) == ["0.25배", "0.5배", "0.75배", "보통", "1.25배", "1.5배",
+                                                             "1.75배", "2배"] and choices["보통"].isChecked(), str(list(choices)))
+choices["1.5배"].trigger()
+check("메뉴에서 고르면 속도와 버튼이 바뀜", wait(lambda: controls.speed_button.text() == "1.5x", 2)
+      and abs(float(video.get("speed", 0)) - 1.5) < 1e-6, f"{controls.speed_button.text()} / {video.get('speed')}")
+win.change_speed(0.1)
+win._fill_speed_menu()
+chosen = [a.text() for a in win.menu_speed.actions() if a.isChecked()]
+check("키로 맞춘 속도(1.6배)도 버튼과 메뉴에 나옴", wait(lambda: controls.speed_button.text() == "1.6x", 2)
+      and chosen == ["직접 맞춘 속도 (1.6배)"], str(chosen))
+win.change_speed(None)
+check("원래 속도로 돌아옴", wait(lambda: controls.speed_button.text() == "1x", 2) and float(video.get("speed", 0)) == 1.0)
+
+# ---- 탐색 막대 미리보기: 마우스를 올린 자리의 시간과 화면 (영상은 1.5초에 멈춰 있다) ----
+preview = controls.preview
+
+
+def hover(fraction):
+    point = QPointF(controls.seek.x_at(fraction), controls.seek.height() / 2)
+    QApplication.sendEvent(controls.seek, QMouseEvent(QEvent.MouseMove, point, controls.seek.mapToGlobal(point),
+                                                      Qt.NoButton, Qt.NoButton, Qt.NoModifier))
+
+
+hover(0.9)
+check("탐색 막대에 마우스를 올리면 그 자리의 시간이 뜸", preview.isVisible() and preview.time.text() == "00:18", preview.time.text())
+check("그 자리의 화면이 뜸", wait(preview.has_image, 8), "; ".join(win.thumbs.log[-2:]))
+late = preview.picture.pixmap().toImage()
+check("미리보기는 조작 막대 바로 위, 가리킨 자리에 뜸", preview.geometry().bottom() < controls.mapToGlobal(QPoint(0, 0)).y()
+      and abs(preview.geometry().center().x() - controls.seek.mapToGlobal(QPoint(round(controls.seek.x_at(0.9)), 0)).x()) <= 2,
+      str(preview.geometry().getRect()))
+hover(0.1)
+check("자리를 옮기면 시간과 화면이 바뀜", preview.time.text() == "00:02"
+      and wait(lambda: preview.picture.pixmap().toImage() != late, 5), preview.time.text())
+early = preview.picture.pixmap().toImage()
+corner = early.pixelColor(early.width() * 3 // 4, early.height() // 4)      # 오른쪽 위는 초록 구역
+check("미리보기 그림이 그 영상의 화면", abs(early.width() / early.height() - 16 / 9) < 0.02 and corner.green() > 120 and corner.red() < 110,
+      f"크기 {early.width()}x{early.height()}, 오른쪽 위 색 ({corner.red()},{corner.green()},{corner.blue()})")
+check("미리보기를 보는 동안 보던 자리는 그대로", abs(float(video.get("time-pos", 0)) - 1.5) < 0.05 and bool(video.get("pause")),
+      f"{video.get('time-pos', 0):.2f}초")
+QApplication.sendEvent(controls.seek, QEvent(QEvent.Leave))
+check("마우스가 벗어나면 사라짐", not preview.isVisible())
 
 video.seek_absolute(3.0)
 wait(lambda: abs(float(video.get("time-pos", 0)) - 3.0) < 0.05, 3)
