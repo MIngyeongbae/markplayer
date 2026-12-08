@@ -80,10 +80,14 @@ class Plugin(Base):
 
 | 이름 | 뜻 |
 |---|---|
-| `api.path` | 지금 열린 파일 (`Path` 또는 `None`) |
+| `api.path` | 지금 열린 파일 (`Path`). 인터넷 주소를 보고 있거나 연 것이 없으면 `None` |
+| `api.url` | 지금 열린 인터넷 주소 (사용자가 연 주소 그대로). 파일을 보고 있으면 `None` |
+| `api.title` | 지금 보는 것의 제목. 파일이면 파일 이름, 인터넷 영상이면 그 영상의 제목 |
+| `api.via` | 그 주소를 연 방법: `"direct"` (주소가 영상 파일), `"page"` / `"browser"` (플레이어가 페이지에서 찾음), `"yt-dlp"`. 파일을 보고 있거나 아직 열리지 않았으면 `None` |
+| `api.stream` | 플레이어가 페이지에서 직접 찾아낸 영상 `{"url", "headers", "title", "kind", "via"}`. `api.via` 가 `"page"`, `"browser"` 일 때만 있고, 그 밖에는 `None` (그때는 `api.url` 을 그대로 쓰면 된다) |
 | `api.position`, `api.duration` | 지금 위치, 전체 길이 (초) |
 | `api.paused`, `api.has_video` | 멈춤 여부, 영상이 떠 있는지 |
-| `api.open(경로)` | 파일 열기 (자막 파일이면 지금 영상에 붙인다) |
+| `api.open(경로)` | 파일이나 인터넷 주소(http, https) 열기 (자막 파일이면 지금 영상에 붙인다) |
 | `api.play()`, `api.pause()`, `api.toggle_pause()` | 재생, 멈춤 |
 | `api.seek(초, relative=True, exact=True)` | 지금 자리에서 이동. `relative=False` 면 처음부터 잰 자리로 |
 | `api.show_text(글, ms=1500)` | 화면 위에 글을 잠깐 띄우기 |
@@ -108,7 +112,8 @@ class Plugin(Base):
 
 | 이름 | 함수가 받는 것 | 언제 |
 |---|---|---|
-| `"file-loaded"` | `path` | 영상을 불러왔다 |
+| `"file-loaded"` | `path` | 영상 파일을 불러왔다 |
+| `"url-loaded"` | `url` | 인터넷 주소의 영상을 불러왔다 (여러 개가 든 주소면 영상이 바뀔 때마다) |
 | `"position"` | `seconds` | 재생 위치가 바뀌었다 (1초에 10번쯤) |
 | `"duration"` | `seconds` | 영상 길이를 알게 됐다 |
 | `"pause"` | `paused` | 멈추거나 다시 재생했다 |
@@ -152,7 +157,9 @@ api.settings["count"] += 1
 - **버전**: `api` 숫자가 플레이어보다 크면 켜지지 않고 "더 새로운 플레이어가 필요합니다" 로 나온다. 창구에 이름이
   더해지는 것은 같은 숫자 안에서 일어나고, 있던 이름의 동작이 바뀌면 숫자가 올라간다.
 - **쓸 수 있는 패키지**: 플레이어에 든 것 (Python 표준 라이브러리, PySide6, Pillow). 다른 패키지가 필요하면
-  확장 기능 폴더에 함께 넣는다.
+  확장 기능 폴더에 함께 넣는다. yt-dlp 와 playwright 는 설치되어 있지 않을 수 있으니, 쓰려면 있는지 먼저 확인한다.
+- **파일과 인터넷 주소**: `api.path` 가 `None` 일 수 있다 (인터넷 영상을 볼 때). 파일 이름이 필요하면 `api.title` 을 쓴다.
+  둘 다 받으려면 `"file-loaded"` 와 `"url-loaded"` 를 함께 듣는다.
 - **남의 것을 건드리지 않기**: 다른 확장 기능의 설정이나 폴더, 사용자의 영상 파일을 고치지 않는다.
 
 ## 시험하기
@@ -171,3 +178,4 @@ $env:MARKPLAYER_DATA = "C:\temp\mp-test"; .\MarkPlayer.exe --new-window
 
 `markplayer/builtin/<이름>/` 에 같은 모양(`plugin.json`, `__init__.py`)으로 두면 기본 확장 기능이 된다.
 기본 확장 기능은 처음부터 켜져 있고 사용자가 끌 수 있다. 창구는 똑같이 `plugin_api` 만 쓴다.
+`builtin/download` (내려받기) 가 짧은 본보기다: 메뉴와 조작 막대 버튼, `api.url` / `api.via` / `api.stream`, 따로 띄운 프로그램의 진행 상황 보이기.

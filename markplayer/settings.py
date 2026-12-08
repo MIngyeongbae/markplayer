@@ -24,7 +24,10 @@ DEFAULTS: dict = {
     "auto_hide_controls": True,  # 재생 중 마우스를 가만히 두면 조작 막대와 커서를 숨긴다
     "show_menu_bar": False,    # 위쪽 메뉴 막대 (꺼 두면 우클릭 메뉴와 ☰ 버튼으로 쓴다)
     "plugins": {},             # 확장 기능: {id: {"enabled": 켜짐 여부, "data": 그 확장 기능의 설정}}
-    "recent": [],
+    "web_ytdlp": True,         # 플레이어가 직접 못 찾은 페이지를 yt-dlp 로도 열어 본다 (설치되어 있을 때만)
+    "web_quality": "best",     # yt-dlp 로 연 영상의 화질: best 또는 세로 크기 (web.QUALITIES)
+    "web_titles": {},          # 최근에 본 인터넷 영상의 제목 {주소: 제목}. 최근 목록에 보인다
+    "recent": [],              # 최근에 연 파일과 인터넷 주소
     "last_dir": "",
     "window": None,            # [x, y, w, h]
 }
@@ -115,6 +118,11 @@ class Settings:
     def __setitem__(self, key: str, value) -> None:
         self._values[key] = value
 
-    def add_recent(self, path: str, limit: int = 10) -> None:
+    def add_recent(self, path: str, limit: int = 10, title: str = "") -> None:
+        """최근 목록의 맨 앞에 넣는다. title: 인터넷 주소일 때 목록에 보일 제목."""
         recent = [p for p in self._values["recent"] if p != path]
         self._values["recent"] = [path, *recent][:limit]
+        titles = self._values["web_titles"] if isinstance(self._values["web_titles"], dict) else {}
+        if title:
+            titles[path] = title[:200]
+        self._values["web_titles"] = {key: value for key, value in titles.items() if key in self._values["recent"]}

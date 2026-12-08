@@ -3,6 +3,9 @@
 mpv 는 이 위젯 안에 자기 창을 하나 만들어 영상을 그린다. 그 창이 마우스를 가져가지 않게
 입력을 꺼 두고(EnableWindow), 클릭과 드래그는 이 위젯이 받는다. 표시(사각형)는 mpv 의
 OSD 위에 그리므로 영상과 한 화면에 합쳐져 나온다.
+
+파일뿐 아니라 인터넷 주소도 연다. 영상 파일의 주소는 엔진이 바로 연다. 영상이 든 페이지를 여는 차례는 메인 창이
+정한다 (web.py 참고). 엔진 안의 ytdl_hook(yt-dlp 를 실행해 영상 주소를 알아낸다)은 load(ytdl=True) 로 부를 때만 돈다.
 """
 from __future__ import annotations
 
@@ -16,13 +19,16 @@ from PIL import Image
 from PySide6.QtCore import QPointF, Qt, QTimer, Signal
 from PySide6.QtWidgets import QWidget
 
+from . import web
 from .geometry import OsdDims, Rect, norm_to_osd, norm_to_pixels, rect_to_norm
+from .settings import data_dir
 
 MARK_OVERLAY_ID = 1
 HINT_OVERLAY_ID = 2
 DRAG_THRESHOLD = 8      # 이만큼 움직여야 드래그로 본다 (픽셀)
 MIN_MARK_PIXELS = 12    # 이보다 작은 표시는 실수로 보고 버린다 (영상 픽셀)
-HINT_TEXT = "영상 파일을 여기에 끌어다 놓으세요\\N우클릭하면 메뉴가 나옵니다"
+HINT_TEXT = "영상 파일을 여기에 끌어다 놓으세요\n우클릭하면 메뉴가 나옵니다"
+FAIL_CHECK_MS = 150     # 엔진이 '열지 못했다'고 알린 뒤 이만큼 있다가 정말 멈췄는지 본다 (재생 목록이면 다음 것으로 넘어간다)
 
 # '가벼운 화면 처리'에서 바꾸는 값들 (mpv 의 fast 프로필과 같다). 끄면 처음 값으로 되돌린다.
 LIGHT_RENDER = {
@@ -41,6 +47,12 @@ _user32.EnableWindow.argtypes = [wintypes.HWND, wintypes.BOOL]
 class _PowerStatus(ctypes.Structure):
     _fields_ = [("ac_line", ctypes.c_ubyte), ("battery_flag", ctypes.c_ubyte), ("battery_percent", ctypes.c_ubyte),
                 ("saver", ctypes.c_ubyte), ("lifetime", wintypes.DWORD), ("full_lifetime", wintypes.DWORD)]
+
+
+def ass_text(text: str) -> str:
+    """화면에 그릴 글(ASS)로 바꾼다. 주소나 경로에 든 \\ 와 { } 가 꾸밈 명령으로 읽히지 않게 한다."""
+    text = text.replace("\\", "\\\ufeff").replace("{", "\\{").replace("}", "\\}")
+    return "\\N".join(line.strip() for line in text.splitlines())
 
 
 def on_battery() -> bool:
@@ -75,6 +87,9 @@ class VideoWidget(QWidget):
     eofChanged = Signal(bool)
     tracksChanged = Signal()
     fileLoaded = Signal()
+    loadFailed = Signal(str)     # 열지 못함 (이유)
+    titleChanged = Signal(str)   # 영상의 제목 (인터넷 영상은 열린 뒤에야 안다)
+    bufferingChanged = Signal(bool)     # 인터넷 영상을 받아 오느라 잠시 멈춤
     clicked = Signal()
     doubleClicked = Signal()
     wheelStep = Signal(int)
@@ -82,6 +97,7 @@ class VideoWidget(QWidget):
     markMade = Signal()          # 드래그가 끝나 표시가 생김
     markCleared = Signal()
     _dimsChanged = Signal()
+    _endedWithError = Signal(int)       # 몇 번째로 연 것이 실패했는지
 
     def __init__(self, settings, watch_dir: Path, parent=None):
         super().__init__(parent)
@@ -97,6 +113,12 @@ class VideoWidget(QWidget):
         self.mark_enabled = False                # 표시를 받아 쓰는 확장 기능이 있을 때만 드래그로 표시를 만든다
         self.log: list[str] = []
         self._hint = True                        # 아무것도 열지 않았을 때의 안내 글
+        self._notice: str | None = None          # 화면 가운데에 띄워 둔 글 (여는 중, 열지 못함)
+        self._opening = False                    # 열어 달라고 했고 아직 결과를 모른다
+        self._load_count = 0                     # 지금까지 연 횟수 (늦게 온 실패 알림을 가려낸다)
+        self._load_errors: list[tuple[str, str]] = []      # 여는 동안 엔진이 낸 오류 (어디서, 글)
+        self._network_ready = False
+        self.ytdlp = web.find_ytdlp()            # load(ytdl=True) 일 때 엔진이 실행하는 프로그램. 없으면 None (없어도 된다)
         self._cursor_hidden = False
         self._press: QPointF | None = None
         self._dragging = False
@@ -104,6 +126,10 @@ class VideoWidget(QWidget):
         self._last_pos = -10.0
         self._last_pos_emit = 0.0
 
+        # exclude 에 모든 주소를 넣어 둔다: 엔진이 주소를 못 열었을 때 제멋대로 yt-dlp 를 돌리지 않고, ytdl:// 로 부를 때만 돈다
+        hook = {"ytdl_hook-exclude": "."}
+        if self.ytdlp:
+            hook["ytdl_hook-ytdl_path"] = self.ytdlp
         self.player = mpv.MPV(
             wid=str(int(self.winId())),
             config=False,
@@ -135,14 +161,18 @@ class VideoWidget(QWidget):
             save_position_on_quit=True,
             watch_later_dir=str(watch_dir),
             watch_later_options="start",
+            ytdl=True,
+            ytdl_format=web.ytdl_format(settings["web_quality"]),
             loglevel="warn",
             log_handler=self._on_log,
+            script_opts=web.script_opts(hook),
         )
         self._quality_render = {name: self.get(name) for name in LIGHT_RENDER}
         if settings["light_render"]:
             self._apply_render(light=True)
         self._observe()
         self._dimsChanged.connect(self._render_overlays)
+        self._endedWithError.connect(lambda count: QTimer.singleShot(FAIL_CHECK_MS, lambda: self._check_failed(count)))
         self.pauseChanged.connect(self._on_pause_changed)
 
         # mpv 가 창을 다시 만들 수도 있으므로 주기적으로 입력을 꺼 둔다.
@@ -163,11 +193,19 @@ class VideoWidget(QWidget):
         p.observe_property("eof-reached", lambda _n, v: self.eofChanged.emit(bool(v)))
         p.observe_property("track-list", lambda _n, _v: self.tracksChanged.emit())
         p.observe_property("osd-dimensions", lambda _n, _v: self._dimsChanged.emit())
+        p.observe_property("media-title", lambda _n, v: self.titleChanged.emit(str(v or "")))
+        p.observe_property("paused-for-cache", lambda _n, v: self.bufferingChanged.emit(bool(v)))
 
         @p.event_callback("file-loaded")
         def _loaded(_event):
             self._loaded = True
+            self._opening = False
             self.fileLoaded.emit()
+
+        @p.event_callback("end-file")
+        def _ended(event):      # 엔진의 스레드에서 불린다. event 는 이 함수 안에서만 읽을 수 있다
+            if event.data.reason == mpv.MpvEventEndFile.ERROR:
+                self._endedWithError.emit(self._load_count)
 
     def _on_time(self, _name, value) -> None:
         if value is None:
@@ -180,6 +218,31 @@ class VideoWidget(QWidget):
     def _on_log(self, level: str, component: str, message: str) -> None:
         self.log.append(f"[{level}] {component}: {message.strip()}")
         del self.log[:-200]
+        if self._opening and level in ("error", "fatal"):
+            self._load_errors.append((component, message.strip()))
+
+    def _check_failed(self, count: int) -> None:
+        """여는 데 실패했는지 확인하고 알린다. 엔진이 다음 것으로 넘어갔거나 그사이 다른 것을 열었으면 아무 일도 없다."""
+        if count == self._load_count and self._opening and not self._loaded and bool(self.get("idle-active", False)):
+            self._opening = False
+            self.loadFailed.emit(self._failure_reason())
+
+    def _failure_reason(self) -> str:
+        errors = [(part, text) for part, text in self._load_errors if text]
+        for part, text in errors:
+            if part == "ytdl_hook" and "ERROR:" in text:        # yt-dlp 가 알려 준 이유
+                reason = text.split("ERROR:", 1)[1].strip()
+                if reason.startswith("Unsupported URL"):
+                    return "yt-dlp 가 모르는 페이지입니다"
+                return reason[:200]
+        if any(part == "ytdl_hook" and "not found" in text for part, text in errors):
+            return "yt-dlp 를 실행하지 못했습니다"
+        if any("certificate" in text.lower() for _part, text in errors):
+            return "사이트의 인증서를 확인하지 못했습니다"
+        for part, text in errors:
+            if "HTTP error" in text or part == "cplayer":
+                return text[:200]
+        return errors[-1][1][:200] if errors else ""
 
     def _ensure_passthrough(self) -> None:
         parent = int(self.winId())
@@ -243,16 +306,59 @@ class VideoWidget(QWidget):
 
     # ---- 재생 ----------------------------------------------------------------
 
-    def load(self, path: Path) -> None:
+    def load(self, source: Path | str, headers: dict | None = None, title: str = "", ytdl: bool = False) -> None:
+        """파일(Path)이나 인터넷 주소(str)를 연다. 열리면 fileLoaded, 못 열면 loadFailed 가 나온다.
+
+        headers, title: 페이지에서 직접 찾아낸 영상 주소를 열 때, 그 주소를 받는 데 필요한 헤더와 영상의 제목.
+        ytdl: 주소가 영상이 든 페이지이고, yt-dlp 를 실행해 영상 주소를 알아내게 한다.
+        """
         self.clear_mark()
         self._save_position()
         self._loaded = False
-        if self._hint:
-            self._hint = False
-            self._render_hint()
+        self._hint = False
+        self._notice = None
+        self._render_hint()
         self._set("video-sync", sync_mode(self.settings["display_sync"], on_battery()))    # 그사이 전원을 뽑았을 수 있다
-        self.player.loadfile(str(path), "replace")
+        if isinstance(source, str):
+            self._prepare_network()
+        # 아래 값은 이번에 여는 것에만 쓴다. 열 때마다 다시 정하므로 앞의 것이 남지 않는다
+        sent = {str(key).lower(): str(value) for key, value in (headers or {}).items()}
+        self._set("user-agent", sent.pop("user-agent", "") or web.USER_AGENT)
+        self._set("referrer", sent.pop("referer", ""))
+        self._set("http-header-fields", [f"{key}: {value}" for key, value in sent.items()])
+        self._set("force-media-title", title)
+        self._load_errors = []
+        self._load_count += 1
+        self._opening = True
+        self.player.loadfile(f"ytdl://{source}" if ytdl else str(source), "replace")
         self.player.pause = False
+
+    def stop(self) -> None:
+        """보던 것을 닫는다 (아무것도 열지 않은 상태로)."""
+        self.clear_mark()
+        self._save_position()
+        self._loaded = False
+        self._opening = False
+        self._load_count += 1
+        self.command("stop")
+
+    def _prepare_network(self) -> None:
+        """인터넷 주소를 처음 열 때 한 번: https 를 확인할 인증서 묶음을 엔진에 알려 준다 (web.ca_bundle 의 설명)."""
+        if self._network_ready:
+            return
+        self._network_ready = True
+        bundle = web.ca_bundle(data_dir())
+        if bundle:
+            self._set("tls-ca-file", bundle)
+
+    def set_web_quality(self, quality) -> None:
+        """인터넷 영상의 화질. 다음에 여는 주소부터 쓰인다."""
+        self._set("ytdl-format", web.ytdl_format(quality))
+
+    def set_notice(self, text: str | None) -> None:
+        """화면 가운데에 흐린 글을 띄워 둔다 (여는 중, 열지 못함). None 이면 지운다. 다른 것을 열면 지워진다."""
+        self._notice = text or None
+        self._render_hint()
 
     @property
     def loaded(self) -> bool:
@@ -362,11 +468,13 @@ class VideoWidget(QWidget):
 
     def _render_hint(self) -> None:
         dims = self.dims()
-        if not self._hint or dims is None:
+        text = self._notice or (HINT_TEXT if self._hint else None)
+        if text is None or dims is None:
             self.command("osd-overlay", id=HINT_OVERLAY_ID, format="none", data="")
             return
         size = max(14, round(min(dims.w, dims.h) / 30))
-        data = f"{{\\an5\\fnMalgun Gothic\\fs{size}\\bord0\\shad0\\1c&H505050&}}{HINT_TEXT}"
+        color = "707070" if self._notice else "505050"      # 알리는 글은 안내 글보다 조금 밝게
+        data = f"{{\\an5\\fnMalgun Gothic\\fs{size}\\bord0\\shad0\\1c&H{color}&}}{ass_text(text)}"
         self.command("osd-overlay", id=HINT_OVERLAY_ID, format="ass-events", data=data,
                      res_x=dims.w, res_y=dims.h, z=0, hidden=False)
 

@@ -1,0 +1,8 @@
+{
+  "id": "download",
+  "name": "내려받기",
+  "version": "1.0.0",
+  "api": 1,
+  "author": "MarkPlayer",
+  "description": "보고 있는 인터넷 영상을 파일로 내려받습니다 (Ctrl+D). yt-dlp 가 있으면 그것으로, 없으면 ffmpeg 로 받습니다."
+}

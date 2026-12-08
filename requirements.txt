@@ -1,3 +1,4 @@
 PySide6>=6.9
 mpv>=1.0.8
 pillow>=12.0
+certifi         # https 주소를 확인할 인증서 목록

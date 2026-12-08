@@ -3,6 +3,9 @@
 화면에는 영상 말고 눈에 걸리는 것이 없게 한다. 메뉴 막대는 숨겨 두고(우클릭이나 ☰ 버튼으로 연다),
 재생 중에 마우스를 가만히 두면 조작 막대의 내용과 커서도 사라진다.
 AI 같은 부가 기능은 이 창이 직접 알지 못한다. 확장 기능(plugins.py)이 plugin_api 를 통해 붙는다.
+
+파일과 인터넷 주소를 연다. 주소는 엔진이 바로 열어 보고, 페이지면 web.PageScan 으로 그 안의 영상 주소를 직접 찾는다.
+yt-dlp 는 있으면 중간에 한 번 써 보는 보조다 (차례는 web.STAGES).
 """
 from __future__ import annotations
 
@@ -13,10 +16,10 @@ from pathlib import Path
 from PySide6.QtCore import QEvent, QPoint, Qt, QTimer
 from PySide6.QtGui import QAction, QActionGroup, QCursor, QKeySequence
 from PySide6.QtWidgets import (
-    QApplication, QDockWidget, QFileDialog, QMainWindow, QMenu, QMessageBox, QVBoxLayout, QWidget,
+    QApplication, QDockWidget, QFileDialog, QInputDialog, QMainWindow, QMenu, QMessageBox, QVBoxLayout, QWidget,
 )
 
-from . import __version__, subtitles
+from . import __version__, subtitles, web
 from .capture import Capture, format_time, save_capture
 from .controls import ControlBar, speed_text
 from .events import EventHub
@@ -29,6 +32,7 @@ from .video import VideoWidget
 SUB_FILTER = "자막 (" + " ".join(f"*{ext}" for ext in sorted(subtitles.SUB_EXTS)) + ");;모든 파일 (*)"
 MEDIA_FILTER = "영상과 음악 (" + " ".join(f"*{ext}" for ext in sorted(subtitles.MEDIA_EXTS)) + ");;모든 파일 (*)"
 IDLE_SECONDS = 2.5      # 재생 중 마우스를 이만큼 가만히 두면 조작 막대와 커서를 숨긴다
+BUFFERING_MS = 500      # 인터넷 영상이 이만큼 넘게 멈춰 있으면 '받아 오는 중' 이라고 알린다
 SPEEDS = (0.25, 0.5, 0.75, 1.0, 1.25, 1.5, 1.75, 2.0)     # 배속 메뉴에 나오는 값. X / C 키로는 0.25~4배까지 0.1씩 바꾼다
 
 
@@ -37,8 +41,16 @@ class MainWindow(QMainWindow):
         super().__init__()
         self.settings = settings
         self.events = EventHub()                # 확장 기능에 알리는 일들 (plugin_api.EVENTS)
-        self.current: Path | None = None
-        self.playlist: list[Path] = []
+        self.current: Path | None = None        # 지금 연 파일
+        self.url: str | None = None             # 지금 연 인터넷 주소 (파일을 보고 있으면 None)
+        self.stream: dict | None = None         # 그 주소의 페이지에서 직접 찾아낸 영상 (web.PageScan 의 결과). 아니면 None
+        self.via: str | None = None             # 그 주소를 연 방법: direct | page | yt-dlp | browser (web.STAGES). 아직 못 열었으면 None
+        self.playlist: list[Path | str] = []
+        self._media_title = ""                  # 인터넷 영상의 제목 (열린 뒤에 엔진이 알려 준다)
+        self._stage = ""                        # 지금 주소를 여는 데 쓰고 있는 방법 (web.STAGES, 또는 브라우저 창을 띄운 "show")
+        self._reasons: dict[str, str] = {}      # 방법마다 못 연 이유
+        self._buffering = False
+        self._buffering_shown = False
         self._pending_subs: list[Path] = []     # 영상과 함께 끌어다 놓은 자막 (영상이 열린 뒤 붙인다)
         self.duration = 0.0
         self._paused = True
@@ -56,6 +68,7 @@ class MainWindow(QMainWindow):
         self.video = VideoWidget(settings, sub_dir("watch_later"), self)
         self.controls = ControlBar(self)
         self.thumbs = Thumbnailer(self)         # 탐색 막대 미리보기에 쓸 화면을 만든다 (처음 쓸 때 엔진이 뜬다)
+        self.scan = web.PageScan(sub_dir("browser"), self)      # 엔진이 못 여는 페이지에서 영상 주소를 찾는다
         central = QWidget(self)
         layout = QVBoxLayout(central)
         layout.setContentsMargins(0, 0, 0, 0)
@@ -113,6 +126,14 @@ class MainWindow(QMainWindow):
         v = self.video
         a = self._action
         self.act_open = a("열기…", self.open_dialog, "Ctrl+O")
+        self.act_open_url = a("주소 열기…", self.open_url_dialog, "Ctrl+U")
+        self.act_paste = a("복사해 둔 주소 열기", self.open_clipboard, "Ctrl+V")
+        self.act_browser = a("브라우저 창에서 영상 찾기", self.find_in_browser)
+        self.act_ytdlp = a("직접 못 찾은 페이지는 yt-dlp 로 열어 보기 (유튜브 등)", self._set_use_ytdlp, checkable=True)
+        self.act_ytdlp.setChecked(bool(self.settings["web_ytdlp"]) and self.video.ytdlp is not None)
+        self.act_ytdlp.setEnabled(self.video.ytdlp is not None)
+        if self.video.ytdlp is None:
+            self.act_ytdlp.setText("yt-dlp 로 열어 보기 (설치되어 있지 않음)")
         self.act_open_sub = a("자막 파일 열기…", self.open_subtitle_dialog, "Alt+O")
         self.act_quit = a("끝내기", self.close, "Ctrl+Q")
 
@@ -161,9 +182,15 @@ class MainWindow(QMainWindow):
         bar = self.menuBar()
         self.menu_file = bar.addMenu("파일")
         self.menu_file.addAction(self.act_open)
+        self.menu_file.addAction(self.act_open_url)
+        self.menu_file.addAction(self.act_paste)
         self.menu_file.addAction(self.act_open_sub)
-        self.menu_recent = self.menu_file.addMenu("최근 파일")
+        self.menu_recent = self.menu_file.addMenu("최근에 본 것")
         self.menu_recent.aboutToShow.connect(self._fill_recent)
+        self.menu_file.addSeparator()
+        self.menu_file.addAction(self.act_browser)
+        self.menu_file.addAction(self.act_ytdlp)
+        self.menu_file.aboutToShow.connect(lambda: self.act_browser.setEnabled(self.url is not None))
         self.menu_file.addSeparator()
         self.menu_file.addAction(self.opt_single)
         self.menu_file.addSeparator()
@@ -177,6 +204,8 @@ class MainWindow(QMainWindow):
         self.menu_play.addSeparator()
         self.menu_speed = self.menu_play.addMenu("재생 속도")
         self.menu_speed.aboutToShow.connect(self._fill_speed_menu)
+        self.menu_quality = self.menu_play.addMenu("인터넷 영상 화질 (yt-dlp)")
+        self.menu_quality.aboutToShow.connect(self._fill_quality_menu)
         self.menu_play.addSeparator()
         self.menu_render = self.menu_play.addMenu("화면 처리")
         self.menu_render.addActions([self.opt_sync, self.opt_deinterlace, self.opt_hwdec, self.opt_light])
@@ -210,6 +239,11 @@ class MainWindow(QMainWindow):
         v.muteChanged.connect(self._on_mute)
         v.speedChanged.connect(c.set_speed)
         v.fileLoaded.connect(self._on_file_loaded)
+        v.loadFailed.connect(self._on_load_failed)
+        v.titleChanged.connect(self._on_media_title)
+        v.bufferingChanged.connect(self._on_buffering)
+        self.scan.finished.connect(self._on_scan_finished)
+        self.scan.status.connect(self._on_scan_status)
         v.clicked.connect(self._on_video_clicked)
         v.doubleClicked.connect(self._on_video_double_clicked)
         v.wheelStep.connect(self._on_wheel)
@@ -280,7 +314,7 @@ class MainWindow(QMainWindow):
     def make_capture(self, frame, rect) -> Capture:
         return save_capture(
             sub_dir("captures"), frame, rect,
-            title=self.current.name if self.current else "",
+            title=self.title,
             position=float(self.video.get("time-pos", 0.0)),
             duration=self.duration,
             subtitle=str(self.video.get("sub-text", "") or "").strip(),
@@ -304,13 +338,59 @@ class MainWindow(QMainWindow):
         if names:
             self.open_paths(names)
 
+    def open_url_dialog(self) -> None:
+        """주소를 넣는 창을 띄운다. 복사해 둔 주소가 있으면 미리 넣어 둔다."""
+        dialog = QInputDialog(self)
+        dialog.setInputMode(QInputDialog.TextInput)
+        dialog.setWindowTitle("주소 열기")
+        dialog.setLabelText("영상이 있는 페이지나 영상 파일의 주소 (http, https)")
+        dialog.setTextValue(web.find_url(QApplication.clipboard().text()) or "")
+        dialog.setOkButtonText("열기")
+        dialog.setCancelButtonText("취소")
+        dialog.resize(max(620, dialog.width()), dialog.height())
+        dark_title_bar(dialog)
+        if dialog.exec() != QInputDialog.Accepted or not dialog.textValue().strip():
+            return
+        url = web.clean_url(dialog.textValue())
+        if url is None:
+            self.video.show_text("주소가 아닙니다 (http:// 나 https:// 로 시작해야 합니다)", 3000)
+        else:
+            self.open_paths([url])
+
+    def open_clipboard(self) -> None:
+        """복사해 둔 주소(나 탐색기에서 복사한 파일)를 연다."""
+        mime = QApplication.clipboard().mimeData()
+        names = self._names_from(mime) if mime is not None else []
+        if names:
+            self.open_paths(names)
+        else:
+            self.video.show_text("복사해 둔 주소가 없습니다", 2000)
+
+    @staticmethod
+    def _names_from(mime) -> list[str]:
+        """끌어다 놓거나 복사한 것에서 열 수 있는 것(파일 경로, http 주소)을 꺼낸다."""
+        names = []
+        for url in mime.urls():
+            if url.isLocalFile():
+                names.append(url.toLocalFile())
+            elif web.is_url(bytes(url.toEncoded()).decode("ascii", "ignore")):
+                names.append(bytes(url.toEncoded()).decode("ascii", "ignore"))
+        if not names and mime.hasText():
+            found = web.find_url(mime.text())
+            if found:
+                names.append(found)
+        return names
+
     def open_paths(self, names) -> None:
-        """파일 여러 개를 받는다. 자막은 지금 영상에 붙이고, 영상은 첫 번째부터 재생한다."""
-        paths = [Path(n) for n in names if n and Path(n).is_file()]
+        """파일과 인터넷 주소 여러 개를 받는다. 자막은 지금 영상에 붙이고, 영상은 첫 번째부터 재생한다."""
+        names = [str(n).strip() for n in names if n]
+        urls = [n for n in names if web.is_url(n)]
+        paths = [Path(n) for n in names if not web.is_url(n) and Path(n).is_file()]
         subs = [p for p in paths if p.suffix.lower() in subtitles.SUB_EXTS]
-        media = [p for p in paths if p.suffix.lower() not in subtitles.SUB_EXTS]
+        media: list[Path | str] = [p for p in paths if p.suffix.lower() not in subtitles.SUB_EXTS] + urls
         if media:
-            self.playlist = media if len(media) > 1 else subtitles.siblings(media[0])
+            alone = len(media) == 1 and isinstance(media[0], Path)
+            self.playlist = subtitles.siblings(media[0]) if alone else media
             self._pending_subs = subs
             self.play(media[0])
         elif subs and self.video.loaded:
@@ -335,23 +415,168 @@ class MainWindow(QMainWindow):
         except (AttributeError, OSError):
             pass
 
-    def play(self, path: Path) -> None:
-        self.current = path
+    @property
+    def title(self) -> str:
+        """지금 보는 것의 제목: 파일이면 파일 이름, 인터넷 영상이면 그 영상의 제목 (아직 모르면 주소)."""
+        if self.current is not None:
+            return self.current.name
+        if self.url is not None:
+            return self._media_title or web.short(self.url)
+        return ""
+
+    def play(self, item: Path | str) -> None:
+        """파일(Path)이나 인터넷 주소(str) 하나를 연다."""
+        network = isinstance(item, str)
+        self.scan.cancel()
+        self.current = None if network else item
+        self.url = item if network else None
+        self.stream = None
+        self.via = None
+        self._media_title = ""
+        self._stage = "direct" if network else ""
+        self._reasons = {}
         self.duration = 0.0
         self._ended = False
         self.thumbs.cancel()
         self.controls.hide_preview()
         self.controls.set_preview_image(None)
-        self.video.load(path)
-        self.setWindowTitle(f"{path.name} - {APP_NAME}")
-        self.settings.add_recent(str(path))
-        self.settings["last_dir"] = str(path.parent)
+        self.video.load(item)
+        self.setWindowTitle(f"{self.title} - {APP_NAME}")
+        if network:     # 열리기까지 몇 초 걸린다. 최근 목록에는 열린 뒤에 넣는다
+            self.video.set_notice(f"여는 중…\n{web.short(item)}")
+        else:
+            self.settings.add_recent(str(item))
+            self.settings["last_dir"] = str(item.parent)
+
+    # ---- 인터넷 주소: 한 방법이 못 열면 다음 방법으로 (web.STAGES) ----
+
+    def use_ytdlp(self) -> bool:
+        """yt-dlp 를 써 볼지: 설치되어 있고 사용자가 꺼 두지 않았을 때."""
+        return bool(self.settings["web_ytdlp"]) and self.video.ytdlp is not None
+
+    def _set_use_ytdlp(self) -> None:
+        self.settings["web_ytdlp"] = self.act_ytdlp.isChecked()
+
+    def _try_next(self) -> None:
+        """지금 방법으로는 못 열었다. 다음 방법을 써 본다. 남은 것이 없으면 못 열었다고 알린다."""
+        if self.url is None:
+            return
+        self.stream = None
+        after = web.STAGES[web.STAGES.index(self._stage) + 1:] if self._stage in web.STAGES else ()
+        for stage in after:
+            if stage == "yt-dlp" and not self.use_ytdlp() or stage == "browser" and not web.can_use_browser():
+                continue
+            self._stage = stage
+            if stage == "yt-dlp":
+                self.video.load(self.url, ytdl=True)
+                self.video.set_notice(f"yt-dlp 로 여는 중…\n{web.short(self.url)}")
+            else:
+                self.video.set_notice(f"페이지에서 영상을 찾는 중…\n{web.short(self.url)}")
+                self.scan.start(self.url, stage)
+            return
+        self._show_failure()
+
+    def _reopen(self) -> None:
+        """yt-dlp 로 연 주소를 다시 연다 (화질을 바꿨을 때). 보던 자리는 엔진이 적어 두었다가 이어 간다."""
+        if self.url is None or self.via != "yt-dlp":
+            return
+        self.duration = 0.0
+        self._ended = False
+        self._stage = "yt-dlp"
+        self.video.load(self.url, ytdl=True)
+        self.video.set_notice(f"여는 중…\n{web.short(self.url)}")
+
+    def find_in_browser(self) -> None:
+        """브라우저 창을 띄워 지금 주소의 영상을 찾는다: 로그인하거나 재생을 직접 눌러야 하는 페이지, 엉뚱한 영상이 잡혔을 때."""
+        if self.url is None:
+            return
+        self.video.stop()
+        self.duration = 0.0
+        self.controls.set_duration(0.0)
+        self._sync_pause()
+        self._stage = "show"
+        self._reasons = {}
+        self.video.set_notice(f"열린 브라우저 창에서 영상을 재생해 주세요\n{web.short(self.url)}")
+        self.scan.start(self.url, "show")
+
+    def _on_load_failed(self, reason: str) -> None:
+        """엔진이 열지 못했다. 인터넷 주소면 다음 방법으로 넘어간다."""
+        if self.url is None:
+            return
+        if reason and self._stage != "direct":      # 주소가 영상 파일이 아니라는 것은 이유로 칠 것이 못 된다
+            self._reasons[self._stage] = reason
+        self._try_next()
+
+    def _on_scan_status(self, url: str, text: str) -> None:
+        if url == self.url:
+            self.video.set_notice(f"{text}…\n{web.short(url)}")
+
+    def _on_scan_finished(self, url: str, stream, error: str) -> None:
+        if url != self.url:
+            return
+        if stream is None:
+            self._reasons[self._stage] = error
+            self._try_next()
+            return
+        self.stream = stream
+        self.video.load(stream["url"], headers=stream["headers"], title=stream["title"])
+        self.video.set_notice(f"여는 중…\n{web.short(url)}")
+        if self._stage == "show":       # 브라우저 창이 닫히고 플레이어가 앞에 온다
+            self.bring_to_front()
+
+    def _show_failure(self) -> None:
+        lines = ["이 주소에서 영상을 열지 못했습니다", web.short(self.url or "")]
+        told = self._reasons.get("yt-dlp", "")
+        read = self._reasons.get("page", "")
+        unreachable = read.startswith("페이지를 읽지 못했습니다")      # 주소가 틀렸거나 인터넷이 끊겼다
+        if told and not unreachable and "모르는 페이지" not in told and not told.startswith("[generic]"):
+            lines.append(f"yt-dlp: {told}")     # yt-dlp 가 아는 사이트인데 못 열었다: 그 이유가 가장 쓸모 있다
+            lines.append("yt-dlp 가 오래되면 사이트가 막는 일이 잦습니다 (pip install -U yt-dlp)")
+        else:
+            lines.append(self._reasons.get("show") or (read if unreachable else "") or self._reasons.get("browser") or read
+                         or "페이지에서 영상을 찾지 못했습니다")
+            if not self.use_ytdlp():
+                lines.append("유튜브처럼 영상 주소를 감추는 사이트는 yt-dlp 가 있어야 열립니다"
+                             + (" (pip install yt-dlp)" if self.video.ytdlp is None else " (파일 메뉴에서 켭니다)"))
+        if self._stage != "show" and web.can_use_browser():
+            lines.append("로그인하거나 재생을 눌러야 하는 페이지면: 우클릭 → 파일 → 브라우저 창에서 영상 찾기")
+        self.video.set_notice("\n".join(lines))
+        self.setWindowTitle(APP_NAME)
+        self._sync_pause()
+
+    def _on_media_title(self, title: str) -> None:
+        if self.url is None or not title or not self.video.loaded:
+            return
+        self._media_title = title
+        self.setWindowTitle(f"{title} - {APP_NAME}")
+        self.settings.add_recent(self.url, title=title)
+
+    def _on_buffering(self, buffering: bool) -> None:
+        self._buffering = buffering
+        if buffering:
+            QTimer.singleShot(BUFFERING_MS, self._show_buffering)
+        elif self._buffering_shown:
+            self._buffering_shown = False
+            self.video.show_text("", 1)
+
+    def _show_buffering(self) -> None:
+        if self._buffering and self.video.loaded and not self._paused:
+            self._buffering_shown = True
+            self.video.show_text("받아 오는 중…", 60000)
 
     def step_playlist(self, step: int) -> None:
-        if self.current is None or not self.playlist:
+        if self.url is not None and int(self.video.get("playlist-count", 1)) > 1:     # 재생 목록 주소: 목록은 엔진이 들고 있다
+            index = int(self.video.get("playlist-pos", 0)) + step
+            if 0 <= index < int(self.video.get("playlist-count", 1)):
+                self.video.command("playlist-play-index", str(index))
+            else:
+                self.video.show_text("마지막 영상입니다" if step > 0 else "첫 번째 영상입니다")
+            return
+        item = self.url if self.url is not None else self.current
+        if item is None or not self.playlist:
             return
         try:
-            index = self.playlist.index(self.current) + step
+            index = self.playlist.index(item) + step
         except ValueError:
             return
         if 0 <= index < len(self.playlist):
@@ -367,6 +592,20 @@ class MainWindow(QMainWindow):
             self.video.add_subtitle(source.path, source.title, source.lang, select=select and index == chosen)
 
     def _on_file_loaded(self) -> None:
+        self.video.set_notice(None)
+        if self.url is not None:
+            self.via = "browser" if self._stage == "show" else self._stage
+            title = str(self.video.get("media-title", "") or "")
+            if title:
+                self._on_media_title(title)
+            else:
+                self.settings.add_recent(self.url)
+            subs, self._pending_subs = self._pending_subs, []      # 주소와 함께 끌어다 놓은 자막 파일
+            for index, sub in enumerate(subs):
+                self.add_subtitle_file(sub, select=index == 0)
+            self._sync_pause()
+            self.events.emit("url-loaded", self.url)
+            return
         if self.current is None:
             return
         files = subtitles.find_sidecars(self.current) + self._pending_subs
@@ -382,10 +621,16 @@ class MainWindow(QMainWindow):
 
     def _fill_recent(self) -> None:
         self.menu_recent.clear()
+        titles = self.settings["web_titles"] if isinstance(self.settings["web_titles"], dict) else {}
         for name in self.settings["recent"]:
-            action = self.menu_recent.addAction(Path(name).name)
+            if web.is_url(name):
+                label = str(titles.get(name) or web.short(name, 60))
+                label = label if len(label) <= 60 else label[:59] + "…"
+                action = self.menu_recent.addAction(label.replace("&", "&&"))
+            else:
+                action = self.menu_recent.addAction(Path(name).name.replace("&", "&&"))
+                action.setEnabled(Path(name).is_file())
             action.setToolTip(name)
-            action.setEnabled(Path(name).is_file())
             action.triggered.connect(lambda *_, n=name: self.open_paths([n]))
         if not self.settings["recent"]:
             self.menu_recent.addAction("(없음)").setEnabled(False)
@@ -430,11 +675,31 @@ class MainWindow(QMainWindow):
         self._fill_speed_menu()
         self._popup_above(self.menu_speed, self.controls.speed_button)
 
-    def _on_seek_hover(self, fraction: float) -> None:
-        """탐색 막대에 마우스를 올렸다: 그 자리의 시간을 띄우고, 영상이면 그 자리의 화면도 부탁한다."""
-        if self.current is None or self.duration <= 0:
+    def _fill_quality_menu(self) -> None:
+        menu = self.menu_quality
+        menu.clear()
+        group = QActionGroup(menu)
+        for value, label in web.QUALITIES:
+            action = menu.addAction(label)
+            action.setCheckable(True)
+            action.setChecked(str(self.settings["web_quality"]) == value)
+            action.triggered.connect(lambda *_, q=value: self.set_web_quality(q))
+            group.addAction(action)
+
+    def set_web_quality(self, quality: str) -> None:
+        """yt-dlp 로 여는 영상의 화질을 정한다. 그런 영상을 보고 있으면 그 화질로 다시 연다."""
+        if str(self.settings["web_quality"]) == quality:
             return
-        size = self.video.display_size()
+        self.settings["web_quality"] = quality
+        self.video.set_web_quality(quality)
+        if self.via == "yt-dlp" and self.video.loaded:
+            self._reopen()
+
+    def _on_seek_hover(self, fraction: float) -> None:
+        """탐색 막대에 마우스를 올렸다: 그 자리의 시간을 띄우고, 영상 파일이면 그 자리의 화면도 부탁한다."""
+        if (self.current is None and self.url is None) or self.duration <= 0:
+            return
+        size = self.video.display_size() if self.current is not None else None     # 인터넷 영상은 시간만 (한 번 더 받아 오지 않는다)
         self.controls.show_preview(fraction, size)
         if size is not None:
             self.thumbs.request(self.current, fraction * self.duration, self.controls.preview_box())
@@ -602,6 +867,7 @@ class MainWindow(QMainWindow):
         """메뉴 막대를 숨겨 두었으므로, 모든 메뉴를 한 메뉴 안에 모아 보여 준다."""
         menu = QMenu(self)
         menu.addAction(self.act_open)
+        menu.addAction(self.act_open_url)
         menu.addAction(self.act_play)
         menu.addSeparator()
         for sub in self._top_menus():
@@ -702,11 +968,11 @@ class MainWindow(QMainWindow):
     # ---- 창 ------------------------------------------------------------------
 
     def dragEnterEvent(self, event) -> None:
-        if event.mimeData().hasUrls():
+        if event.mimeData().hasUrls() or web.find_url(event.mimeData().text()):
             event.acceptProposedAction()
 
     def dropEvent(self, event) -> None:
-        names = [url.toLocalFile() for url in event.mimeData().urls() if url.isLocalFile()]
+        names = self._names_from(event.mimeData())      # 파일, 또는 브라우저에서 끌어온 주소
         if names:
             event.acceptProposedAction()
             self.open_paths(names)
@@ -717,6 +983,7 @@ class MainWindow(QMainWindow):
             self.settings["window"] = [geometry.x(), geometry.y(), geometry.width(), geometry.height()]
         self._idle_timer.stop()
         self.controls.hide_preview()
+        self.scan.cancel()
         self.thumbs.shutdown()
         self.plugins.shutdown()
         self.video.shutdown()

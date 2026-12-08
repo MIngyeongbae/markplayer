@@ -27,7 +27,8 @@ from PySide6.QtWidgets import QToolButton, QWidget
 API_VERSION = 1
 
 EVENTS = {
-    "file-loaded": "영상을 불러왔다. callback(path: Path)",
+    "file-loaded": "영상 파일을 불러왔다. callback(path: Path)",
+    "url-loaded": "인터넷 주소의 영상을 불러왔다. callback(url: str)",
     "position": "재생 위치가 바뀌었다 (1초에 10번쯤). callback(seconds: float)",
     "duration": "영상 길이를 알게 됐다. callback(seconds: float)",
     "pause": "멈추거나 다시 재생했다. callback(paused: bool)",
@@ -159,8 +160,35 @@ class PlayerApi:
 
     @property
     def path(self) -> Path | None:
-        """지금 열려 있는 파일."""
+        """지금 열려 있는 파일. 인터넷 주소를 보고 있으면 None (그때는 url)."""
         return self.window.current
+
+    @property
+    def url(self) -> str | None:
+        """지금 열려 있는 인터넷 주소 (사용자가 연 주소 그대로). 파일을 보고 있으면 None."""
+        return self.window.url
+
+    @property
+    def via(self) -> str | None:
+        """지금 인터넷 주소를 연 방법. 파일을 보고 있거나 아직 열리지 않았으면 None.
+
+        "direct" 주소가 영상 파일이었다 / "page", "browser" 플레이어가 페이지에서 찾았다 (stream 에 그 영상이 있다) /
+        "yt-dlp" yt-dlp 가 알아냈다 (url 을 yt-dlp 에 그대로 넘기면 받을 수 있다).
+        """
+        return self.window.via if self.window.url is not None else None
+
+    @property
+    def title(self) -> str:
+        """지금 보는 것의 제목: 파일이면 파일 이름, 인터넷 영상이면 그 영상의 제목. 연 것이 없으면 빈 글."""
+        return self.window.title
+
+    @property
+    def stream(self) -> dict | None:
+        """플레이어가 페이지에서 직접 찾아낸 영상: {"url": 영상 주소, "headers": {요청에 실을 헤더}, "title": 제목, ...}.
+
+        via 가 "page" 나 "browser" 일 때만 있다. 그 밖에는 None 이고, 그때는 url 을 그대로 쓰면 된다.
+        """
+        return copy.deepcopy(self.window.stream)
 
     @property
     def position(self) -> float:
@@ -179,7 +207,7 @@ class PlayerApi:
         return self.window.video.has_video()
 
     def open(self, paths) -> None:
-        """파일을 연다. 자막 파일이면 지금 영상에 붙인다."""
+        """파일이나 인터넷 주소(http, https)를 연다. 자막 파일이면 지금 영상에 붙인다."""
         self.window.open_paths([str(p) for p in ([paths] if isinstance(paths, (str, Path)) else paths)])
 
     def play(self) -> None:

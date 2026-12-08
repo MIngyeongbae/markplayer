@@ -231,7 +231,9 @@ check("확장 기능의 오류가 plugins.log 에 적힘", plugin_log.is_file() 
 # ---- 화면: 영상 말고는 눈에 걸리는 것이 없어야 한다 ----
 check("메뉴 막대는 숨겨져 있음", not win.menuBar().isVisible())
 names = [a.text() for a in win._main_menu().actions() if a.menu()]
-check("우클릭 메뉴에 모든 메뉴가 들어 있음", names == ["파일", "재생", "자막", "소리", "AI", "시험", "화면 저장", "보기", "도움말"], str(names))
+check("우클릭 메뉴에 모든 메뉴가 들어 있음", names == ["파일", "재생", "자막", "소리", "AI", "내려받기", "시험", "화면 저장", "보기", "도움말"],
+      str(names))
+check("파일을 볼 때는 내려받기 버튼이 조작 막대에 없음", not win.plugins.instance("download").button.isVisible())
 check("화면 색이 검정", win.palette().window().color().name() == "#000000"
       and win.controls.palette().window().color().name() == "#000000")
 from PySide6.QtGui import QCursor  # noqa: E402
